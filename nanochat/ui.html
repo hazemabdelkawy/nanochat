@@ -154,6 +154,81 @@
             align-items: flex-end;
         }
 
+        .image-upload-btn {
+            flex-shrink: 0;
+            padding: 0;
+            width: 54px;
+            height: 54px;
+            border: 1px solid #d1d5db;
+            border-radius: 0.75rem;
+            background-color: #ffffff;
+            color: #6b7280;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .image-upload-btn:hover {
+            background-color: #f3f4f6;
+            border-color: #9ca3af;
+        }
+
+        .image-upload-btn input[type="file"] {
+            display: none;
+        }
+
+        .image-preview-container {
+            display: flex;
+            gap: 0.5rem;
+            margin-bottom: 0.5rem;
+            flex-wrap: wrap;
+        }
+
+        .image-preview {
+            position: relative;
+            width: 100px;
+            height: 100px;
+            border-radius: 0.5rem;
+            overflow: hidden;
+            border: 2px solid #e5e7eb;
+        }
+
+        .image-preview img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        .image-preview-remove {
+            position: absolute;
+            top: 4px;
+            right: 4px;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background-color: #111827;
+            color: #ffffff;
+            border: none;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+            padding: 0;
+        }
+
+        .image-preview-remove:hover {
+            background-color: #ef4444;
+        }
+
+        .message-image {
+            max-width: 300px;
+            border-radius: 0.5rem;
+            margin-top: 0.5rem;
+        }
+
         .chat-input {
             flex: 1;
             padding: 0.8rem 1rem;
@@ -254,13 +329,24 @@
 
     <div class="input-container">
         <div class="input-wrapper">
-            <textarea
-                id="chatInput"
-                class="chat-input"
-                placeholder="Ask anything"
-                rows="1"
-                onkeydown="handleKeyDown(event)"
-            ></textarea>
+            <label class="image-upload-btn" title="Upload image">
+                <input type="file" id="imageUpload" accept="image/*" onchange="handleImageUpload(event)">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                    <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                    <polyline points="21 15 16 10 5 21"></polyline>
+                </svg>
+            </label>
+            <div style="flex: 1; display: flex; flex-direction: column; gap: 0.5rem;">
+                <div id="imagePreviewContainer" class="image-preview-container"></div>
+                <textarea
+                    id="chatInput"
+                    class="chat-input"
+                    placeholder="Ask anything"
+                    rows="1"
+                    onkeydown="handleKeyDown(event)"
+                ></textarea>
+            </div>
             <button id="sendButton" class="send-button" onclick="sendMessage()" disabled>
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M22 2L11 13"></path>
@@ -276,11 +362,14 @@
         const chatWrapper = document.getElementById('chatWrapper');
         const chatInput = document.getElementById('chatInput');
         const sendButton = document.getElementById('sendButton');
+        const imagePreviewContainer = document.getElementById('imagePreviewContainer');
+        const imageUpload = document.getElementById('imageUpload');
 
         let messages = [];
         let isGenerating = false;
         let currentTemperature = 0.8;
         let currentTopK = 50;
+        let uploadedImages = []; // Store uploaded images as base64
 
         chatInput.addEventListener('input', function() {
             this.style.height = 'auto';
@@ -312,16 +401,71 @@
             chatInput.style.height = 'auto';
             sendButton.disabled = false;
             isGenerating = false;
+            uploadedImages = [];
+            imagePreviewContainer.innerHTML = '';
             chatInput.focus();
         }
 
-        function addMessage(role, content, messageIndex = null) {
+        function handleImageUpload(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                const imageData = e.target.result;
+                uploadedImages.push(imageData);
+
+                // Create preview
+                const previewDiv = document.createElement('div');
+                previewDiv.className = 'image-preview';
+
+                const img = document.createElement('img');
+                img.src = imageData;
+                previewDiv.appendChild(img);
+
+                const removeBtn = document.createElement('button');
+                removeBtn.className = 'image-preview-remove';
+                removeBtn.innerHTML = '×';
+                removeBtn.onclick = function() {
+                    const index = uploadedImages.indexOf(imageData);
+                    if (index > -1) {
+                        uploadedImages.splice(index, 1);
+                        previewDiv.remove();
+                    }
+                };
+                previewDiv.appendChild(removeBtn);
+
+                imagePreviewContainer.appendChild(previewDiv);
+
+                // Update send button state
+                sendButton.disabled = false;
+            };
+            reader.readAsDataURL(file);
+
+            // Reset file input
+            event.target.value = '';
+        }
+
+        function addMessage(role, content, messageIndex = null, images = null) {
             const messageDiv = document.createElement('div');
             messageDiv.className = `message ${role}`;
 
             const contentDiv = document.createElement('div');
             contentDiv.className = 'message-content';
-            contentDiv.textContent = content;
+
+            // Add images if present
+            if (images && images.length > 0) {
+                images.forEach(imgSrc => {
+                    const img = document.createElement('img');
+                    img.src = imgSrc;
+                    img.className = 'message-image';
+                    contentDiv.appendChild(img);
+                });
+            }
+
+            // Add text content
+            const textNode = document.createTextNode(content);
+            contentDiv.appendChild(textNode);
 
             // Add click handler for user messages to enable editing
             if (role === 'user' && messageIndex !== null) {
@@ -386,17 +530,26 @@
             assistantContent.innerHTML = '<span class="typing-indicator"></span>';
 
             try {
+                // Build request body with optional images
+                const requestBody = {
+                    messages: messages,
+                    temperature: currentTemperature,
+                    top_k: currentTopK,
+                    max_tokens: 512
+                };
+
+                // Add images from the last user message if present
+                const lastMessage = messages[messages.length - 1];
+                if (lastMessage && lastMessage.images && lastMessage.images.length > 0) {
+                    requestBody.images = lastMessage.images;
+                }
+
                 const response = await fetch(`${API_URL}/chat/completions`, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
                     },
-                    body: JSON.stringify({
-                        messages: messages,
-                        temperature: currentTemperature,
-                        top_k: currentTopK,
-                        max_tokens: 512
-                    }),
+                    body: JSON.stringify(requestBody),
                 });
 
                 if (!response.ok) {
@@ -522,7 +675,7 @@
 
         async function sendMessage() {
             const message = chatInput.value.trim();
-            if (!message || isGenerating) return;
+            if ((!message && uploadedImages.length === 0) || isGenerating) return;
 
             // Handle slash commands
             if (message.startsWith('/')) {
@@ -536,8 +689,19 @@
             chatInput.style.height = 'auto';
 
             const userMessageIndex = messages.length;
-            messages.push({ role: 'user', content: message });
-            addMessage('user', message, userMessageIndex);
+            const userMessage = { role: 'user', content: message || 'Describe this image.' };
+
+            // Add images if present
+            if (uploadedImages.length > 0) {
+                userMessage.images = [...uploadedImages];
+            }
+
+            messages.push(userMessage);
+            addMessage('user', userMessage.content, userMessageIndex, uploadedImages.length > 0 ? uploadedImages : null);
+
+            // Clear uploaded images
+            uploadedImages = [];
+            imagePreviewContainer.innerHTML = '';
 
             await generateAssistantResponse();
         }

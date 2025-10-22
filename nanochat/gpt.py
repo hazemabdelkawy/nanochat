@@ -33,6 +33,23 @@ class GPTConfig:
     n_embd: int = 768
 
 
+@dataclass
+class VLMConfig(GPTConfig):
+    """Extended config for Vision-Language Model support."""
+    # Vision encoder settings (DINOv3 small defaults)
+    vision_enabled: bool = True
+    vision_img_size: int = 518
+    vision_patch_size: int = 14
+    vision_embed_dim: int = 384
+    vision_depth: int = 12
+    vision_num_heads: int = 6
+    # Perceiver resampler settings
+    num_visual_tokens: int = 64  # Number of visual tokens to project to
+    resampler_depth: int = 6
+    resampler_num_heads: int = 8
+    resampler_head_dim: int = 64
+
+
 def norm(x):
     # Purely functional rmsnorm with no learnable params
     return F.rms_norm(x, (x.size(-1),))
@@ -305,3 +322,123 @@ class GPT(nn.Module):
             ids = torch.cat((ids, next_ids), dim=1)
             token = next_ids.item()
             yield token
+
+
+class VLM(GPT):
+    """
+    Vision-Language Model that extends GPT with vision capabilities.
+    Uses DINOv3 small as vision encoder and Perceiver resampler for projection.
+    """
+
+    def __init__(self, config):
+        assert isinstance(config, VLMConfig), "VLM requires VLMConfig"
+        super().__init__(config)
+        self.vlm_config = config
+
+        if config.vision_enabled:
+            from nanochat.vision import DINOv3Small, PerceiverResampler
+
+            # Vision encoder (DINOv3 small)
+            self.vision_encoder = DINOv3Small(
+                img_size=config.vision_img_size,
+                patch_size=config.vision_patch_size,
+                embed_dim=config.vision_embed_dim,
+                depth=config.vision_depth,
+                num_heads=config.vision_num_heads,
+            )
+
+            # Vision projector (Perceiver resampler)
+            self.vision_projector = PerceiverResampler(
+                vision_dim=config.vision_embed_dim,
+                language_dim=config.n_embd,
+                num_latents=config.num_visual_tokens,
+                depth=config.resampler_depth,
+                num_heads=config.resampler_num_heads,
+                head_dim=config.resampler_head_dim,
+            )
+
+    def encode_images(self, images):
+        """
+        Encode images to visual tokens.
+
+        Args:
+            images: (B, C, H, W) image tensor
+
+        Returns:
+            (B, num_visual_tokens, n_embd) visual token embeddings
+        """
+        if not self.vlm_config.vision_enabled:
+            raise ValueError("Vision is not enabled in this model")
+
+        # Extract vision features
+        vision_features = self.vision_encoder(images)  # (B, num_patches, vision_embed_dim)
+
+        # Project to language model dimension
+        visual_tokens = self.vision_projector(vision_features)  # (B, num_visual_tokens, n_embd)
+
+        return visual_tokens
+
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean', visual_tokens=None):
+        """
+        Forward pass with optional visual tokens.
+
+        Args:
+            idx: (B, T) token indices
+            targets: (B, T) target token indices for training
+            kv_cache: KV cache for efficient inference
+            loss_reduction: 'mean' or 'none'
+            visual_tokens: (B, num_visual_tokens, n_embd) optional visual token embeddings
+                          These will be prepended to the text token embeddings
+
+        Returns:
+            loss (if targets provided) or logits
+        """
+        B, T = idx.size()
+
+        # Grab the rotary embeddings for the current sequence length
+        T_total = T
+        if visual_tokens is not None:
+            T_total += visual_tokens.size(1)
+
+        assert T_total <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T_total} > {self.cos.size(1)}"
+        assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
+        assert self.cos.dtype == torch.bfloat16, "Rotary embeddings must be in bfloat16"
+
+        T0 = 0 if kv_cache is None else kv_cache.get_pos()
+        cos_sin = self.cos[:, T0:T0+T_total], self.sin[:, T0:T0+T_total]
+
+        # Get text embeddings
+        x = self.transformer.wte(idx)  # (B, T, n_embd)
+
+        # Prepend visual tokens if provided
+        if visual_tokens is not None:
+            x = torch.cat([visual_tokens, x], dim=1)  # (B, num_visual_tokens + T, n_embd)
+
+        # Forward the trunk of the Transformer
+        x = norm(x)
+        for block in self.transformer.h:
+            x = block(x, cos_sin, kv_cache)
+        x = norm(x)
+
+        # Forward the lm_head (compute logits)
+        softcap = 15
+        if targets is not None:
+            # training mode: compute and return the loss
+            logits = self.lm_head(x)
+            logits = softcap * torch.tanh(logits / softcap)
+            logits = logits.float()
+
+            # If we have visual tokens, we need to handle them properly in loss computation
+            if visual_tokens is not None:
+                num_visual = visual_tokens.size(1)
+                # Only compute loss on text tokens, not visual tokens
+                logits = logits[:, num_visual:, :]  # Skip visual token positions
+                # Note: targets should only contain text token targets, not visual
+
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
+            return loss
+        else:
+            # inference mode: compute and return the logits
+            logits = self.lm_head(x)
+            logits = softcap * torch.tanh(logits / softcap)
+            return logits

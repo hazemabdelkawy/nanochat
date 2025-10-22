@@ -159,9 +159,33 @@ class Engine:
     def __init__(self, model, tokenizer):
         self.model = model
         self.tokenizer = tokenizer # needed for tool use
+        self.is_vlm = hasattr(model, 'encode_images')
+
+    def encode_images(self, images):
+        """
+        Encode images to visual tokens using VLM's vision encoder.
+
+        Args:
+            images: (B, C, H, W) image tensor or list of PIL Images
+
+        Returns:
+            (B, num_visual_tokens, n_embd) visual token embeddings
+        """
+        if not self.is_vlm:
+            raise ValueError("This model does not support vision inputs")
+
+        # Convert PIL images to tensor if needed
+        if isinstance(images, list):
+            from nanochat.vision import preprocess_image
+            device = self.model.get_device()
+            images_tensor = torch.cat([preprocess_image(img).to(device) for img in images], dim=0)
+        else:
+            images_tensor = images
+
+        return self.model.encode_images(images_tensor)
 
     @torch.inference_mode()
-    def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
+    def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42, images=None):
         """Same as generate, but does single prefill and then clones the KV cache."""
         assert isinstance(tokens, list) and isinstance(tokens[0], int), "expecting list of ints"
         device = self.model.get_device()
@@ -177,22 +201,46 @@ class Engine:
         assistant_end = get_special("<|assistant_end|>") # if sampled, ends row
         bos = self.tokenizer.get_bos_token_id() # if sampled, ends row
 
+        # Encode images if provided (for VLM)
+        visual_tokens = None
+        if images is not None:
+            visual_tokens = self.encode_images(images)  # (B, num_visual_tokens, n_embd)
+            # For prefill, we need batch size 1
+            if visual_tokens.size(0) != 1:
+                visual_tokens = visual_tokens[:1]  # Take first image
+
         # 1) Run a batch 1 prefill of the prompt tokens
         m = self.model.config
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
+
+        # Account for visual tokens in sequence length
+        prefill_seq_len = len(tokens)
+        if visual_tokens is not None:
+            prefill_seq_len += visual_tokens.size(1)
+
         kv_cache_prefill = KVCache(
             batch_size=1,
-            seq_len=len(tokens),
+            seq_len=prefill_seq_len,
             **kv_model_kwargs,
         )
         ids = torch.tensor([tokens], dtype=torch.long, device=device)
-        logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
+
+        # Forward with visual tokens if this is a VLM
+        if self.is_vlm and hasattr(self.model, 'forward'):
+            logits = self.model.forward(ids, kv_cache=kv_cache_prefill, visual_tokens=visual_tokens)
+        else:
+            logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
+
         logits = logits[:, -1, :]
         next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
         sampled_tokens = next_ids[:, 0].tolist()
 
         # 2) Replicate the KV cache for each sample/row
         kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
+        # Add visual tokens to length hint
+        if visual_tokens is not None:
+            kv_length_hint += visual_tokens.size(1)
+
         kv_cache_decode = KVCache(
             batch_size=num_samples,
             seq_len=kv_length_hint,
@@ -223,6 +271,8 @@ class Engine:
                 first_iteration = False
             else:
                 # Forward the model and get the next token for each row
+                # Note: visual_tokens should NOT be passed during decode, only during prefill
+                # They are already in the KV cache
                 logits = self.model.forward(ids, kv_cache=kv_cache_decode)  # (B, T, vocab_size)
                 logits = logits[:, -1, :]  # (B, vocab_size) at last time step
                 next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
